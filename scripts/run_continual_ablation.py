@@ -89,6 +89,9 @@ def parse_args() -> argparse.Namespace:
         default="cuda:0" if torch.cuda.is_available() else "cpu",
     )
     p.add_argument("--lr-adapt", type=float, default=0.01)
+    p.add_argument("--warmup-epochs", type=float, default=1.0)
+    p.add_argument("--clip-norm", type=float, default=2.0)
+    p.add_argument("--no-amp", action="store_true")
     p.add_argument("--l2sp-lambda", type=float, default=1.0)
     p.add_argument("--svd-energy", type=float, default=0.90)
     p.add_argument("--n-basis-images", type=int, default=128)
@@ -297,7 +300,7 @@ def bn_eval_callback(trainer) -> None:
             m.eval()
 
 
-def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0):
+def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0, clip_norm: float = 2.0):
     class CLTrainer(DetectionTrainer):
         _checked = False
         _U: dict[str, torch.Tensor] = {}
@@ -305,7 +308,11 @@ def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0):
         def optimizer_step(self):
             self.scaler.unscale_(self.optimizer)
             self.cl_modify_grads()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+            total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=clip_norm)
+            if not torch.isfinite(total_norm):
+                self.optimizer.zero_grad()
+                self.scaler.update()
+                return
             self.scaler.step(self.optimizer)
             self.scaler.update()
             self.optimizer.zero_grad()
@@ -400,10 +407,12 @@ def run_train(
             momentum=0.9,
             weight_decay=0.0,
             lrf=0.1,
-            warmup_epochs=0.0,
+            warmup_epochs=args.warmup_epochs,
         )
+        if args.no_amp:
+            kwargs["amp"] = False
         kwargs["trainer"] = make_trainer(
-            method, bases=bases, ref=ref, lam=args.l2sp_lambda
+            method, bases=bases, ref=ref, lam=args.l2sp_lambda, clip_norm=args.clip_norm
         )
     yolo.train(**kwargs)
 
