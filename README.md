@@ -1,103 +1,133 @@
 # ASL Gesture Recognition & Continual Domain-Shift Benchmark (YOLO11n)
 
-Real-time American Sign Language (ASL) gesture detection (YOLO11n + MediaPipe hand-landmarker boxes) with reproducible domain-shift diagnostics and a small exemplar-free continual learning benchmark across sequential visual domains.
+Real-time American Sign Language (ASL) gesture detection (YOLO11n + MediaPipe hand-landmarker boxes) with reproducible domain-shift diagnostics and an exemplar-free continual learning ablation benchmark across sequential visual domains.
 
 - **Pretrained models (Hugging Face):** [asl-unified-webcam-yolo11n-mp](https://huggingface.co/ajdanoff/asl-unified-webcam-yolo11n-mp), [asl-unified-digits-yolo11n-mp](https://huggingface.co/ajdanoff/asl-unified-digits-yolo11n-mp), [asl-unified-letters-yolo11n-mp](https://huggingface.co/ajdanoff/asl-unified-letters-yolo11n-mp)
 - **Held-out webcam benchmarks:** [asl-webcam-benchmark-original](https://huggingface.co/datasets/ajdanoff/asl-webcam-benchmark-original), [asl-webcam-benchmark-augmented](https://huggingface.co/datasets/ajdanoff/asl-webcam-benchmark-augmented)
 - **Failure-mode diagnostic report:** [Unified vs. Specialist YOLO11n Detectors: Failure-Mode Diagnostics](https://ajdanoff.github.io/mlops-portfolio/notes/asl-specialist-models-benchmark/)
 - **ROS 2 swarm control integration:** [gesture-swarm-ros2](https://github.com/ajdanoff/gesture-swarm-ros2)
 
-> **Status:** the continual learning benchmark below is a small pilot (3 seeds, small validation sets, one signer/setup per domain). Its results are preliminary and are reported together with their limitations.
+> **Status:** preliminary 5-seed benchmark (n = 5, sample standard deviation, ddof = 1). The benchmark is separate from the released Hugging Face models, which were trained earlier with different settings (512 px input, 36/10/26 classes, AdamW, random-split validation). Their validation metrics are not comparable with the cross-domain numbers below.
 
-## Continual Learning Benchmark (Exemplar-Free, YOLO11n)
+## Continual Learning Ablation Benchmark (Exemplar-Free, YOLO11n)
 
-The benchmark measures catastrophic forgetting and feature drift when a detector is adapted sequentially to new visual domains **without storing images from earlier stages**. The data are 22 classes, deduplicated with a perceptual dHash (Hamming distance >= 6 between train and val/test), in three training domains and one external test-only domain:
+The benchmark evaluates catastrophic forgetting and representation drift when a compact detector (YOLO11n) is adapted sequentially across visual domains without storing images from earlier stages. All 22 classes are deduplicated with a perceptual dHash (Hamming distance >= 6 between train and val/test splits).
 
 | Stage | Domain | Content | Train / Val |
 |---|---|---|---|
 | 1 | A (`domain_a_studio`) | Studio-style public ASL corpora, all 22 classes | 552 / 119 |
 | 2 | B (`domain_b_webcam_s1`) | Webcam session 1, classes A-F + background | 272 / 45 |
-| 3 | C (`domain_c_webcam_s2`) | Webcam session 2, the other 16 classes (0-9, L, P, R, S, T, U) + background | 412 / 59 |
-| eval | D (`domain_d_heldout_test`) | Independent external webcam set, evaluation only | 231 frames |
+| 3 | C (`domain_c_webcam_s2`) | Webcam session 2, 16 remaining classes (0-9, L, P, R, S, T, U) + background | 412 / 59 |
+| eval | D (`domain_d_heldout_test`) | Independent external webcam test set, evaluation only | 231 frames |
 
-Domain A is split by signer for one of its two sources (hand 5 held out) and by contiguous blocks for the other; webcam domains use temporal block splits with a guard buffer inside each recording.
+Because Domains B and C contain disjoint class subsets, the sequence combines domain-incremental and class-incremental shifts. Forgetting of classes A-F after Stage 3 partly reflects the absence of their labels in Domain C. The cleanest indicator of pure domain forgetting is the accuracy drop on Domain A evaluated on the 16 classes shared with Domain C ("16 shared" below).
 
-Because B and C contain different classes, the scenario is **domain- plus class-incremental**: forgetting of classes A-F after Stage 3 is largely caused by the absence of their labels in Domain C. The cleanest signal of domain forgetting is the drop on Domain A for the 16 classes that are also present in Domain C.
+### Experimental setup and ablation arms
 
-### Methods
-
-All methods use the same YOLO11n model and SGD (lr 0.01, momentum 0.9, no weight decay) during adaptation stages.
+All adaptation stages use SGD (lr = 0.001, momentum = 0.9, weight_decay = 0.0, warmup_epochs = 1.0, gradient clipping max_norm = 2.0, imgsz = 416, batch = 32). Stage 1 trains for 20 epochs, each adaptation stage for 10.
 
 - **Naive FT:** unconstrained sequential fine-tuning.
-- **BN-stats freeze:** BatchNorm running statistics are frozen, all weights remain trainable.
-- **L2-SP anchor:** L2 penalty towards the weights at the start of each stage (lambda = 0.01).
-- **GPM + BN freeze:** layer-wise Gradient Projection Memory (Saha et al., ICLR 2021) applied to the convolutions of layers 0-22 (Detect head left free), with frozen BatchNorm statistics and affine parameters. Bases are computed from input activations (unfolded patches) of the stage's training images and accumulated across stages; only the bases are stored.
+- **BN-stats only:** BatchNorm running statistics (`running_mean`, `running_var`) frozen via `eval()`; affine parameters trainable.
+- **BN-full freeze:** running statistics and affine parameters (`weight`, `bias`) both frozen.
+- **L2-SP anchor** (lambda in {1, 10, 100}, 3 seeds): L2 penalty towards the weights at the start of each stage.
+- **GPM only:** layer-wise Gradient Projection Memory (Saha et al., ICLR 2021; svd-energy = 0.90) on the convolutions of layers 0-22 (the Detect head, layer 23, is left free), with trainable BatchNorm. Bases come from input activations of the stage's training images and are accumulated across stages.
+- **GPM + BN freeze:** GPM combined with full BatchNorm freezing.
+- **Joint A+B+C (upper bound):** offline training on all three domains at once.
 
-GPM is an existing method; this repository adapts it to YOLO11n and combines it with BatchNorm freezing. The contribution of projection versus BN freezing has **not** been separated yet.
+GPM is an existing method; this repository adapts it to YOLO11n and studies it together with BatchNorm freezing.
 
-### Results (3 seeds, mean +- std)
+### Main results (mean +- sample std over seeds)
 
-Std is the population standard deviation over seeds (`np.std`). Metrics are mAP@0.50 (%); forgetting is the mAP drop from the end of the stage where the domain was learned to the end of Stage 3.
+Metrics are mAP@0.50 in %, and forgetting is the drop from the end of the stage where a domain was learned to the end of Stage 3 (in points). References on held-out Domain D: Stage 1 (A only) = 35.68 +- 3.69, joint A+B+C upper bound = 73.43 +- 2.95 (joint three-domain mAP@0.50 = 98.57 +- 0.48).
 
-| Method | Final 3-domain mAP@0.50 | Forgetting A | Forgetting B | Mean forgetting (A, B) | Forgetting A, 16 shared classes | Domain D mAP@0.50 | Domain D recall |
+| Method | Final 3-domain mAP | Forgetting A (all 22) | Forgetting A (16 shared) | Forgetting B | Mean forgetting (A, B) | Domain C mAP | Held-out D mAP |
 |---|---|---|---|---|---|---|---|
-| Naive FT | 44.02 +- 3.09 | 75.58 +- 6.49 | 87.06 +- 5.05 | 81.32 +- 5.08 | 67.53 +- 8.49 | 48.53 +- 5.61 | 45.38 +- 7.85 |
-| BN-stats freeze (invalid, see note) | 56.30 +- 3.87 | 0.00 | 0.00 | 0.00 | 0.00 | 37.52 +- 1.32 | 26.68 +- 3.85 |
-| L2-SP anchor (lambda = 0.01) | 43.03 +- 8.17 | 84.19 +- 3.29 | 78.62 +- 19.10 | 81.40 +- 11.19 | 78.87 +- 4.43 | 49.24 +- 11.11 | 36.41 +- 9.35 |
-| GPM + BN freeze | 59.43 +- 4.03 | 51.26 +- 4.03 | 67.29 +- 10.24 | 59.28 +- 6.34 | 40.25 +- 5.20 | 52.90 +- 4.73 | 43.68 +- 4.82 |
+| Naive FT | 80.16 +- 5.36 | 24.86 +- 5.06 | 23.65 +- 6.12 | 4.09 +- 5.70 | 14.48 +- 5.01 | 85.76 +- 5.49 | 56.33 +- 7.55 |
+| BN-stats only | 80.61 +- 3.84 | 17.75 +- 5.87 | 17.52 +- 6.82 | 19.14 +- 8.44 | 18.45 +- 7.08 | 87.57 +- 3.77 | 63.72 +- 4.94 |
+| BN-full freeze | 79.67 +- 4.36 | 17.86 +- 7.16 | 16.60 +- 8.34 | 21.36 +- 9.19 | 19.61 +- 7.41 | 86.58 +- 4.00 | 63.63 +- 5.81 |
+| GPM only | 70.97 +- 7.38 | 24.85 +- 7.88 | 24.43 +- 10.10 | 0.76 +- 5.79 | 12.80 +- 5.17 | 69.20 +- 13.46 | 46.99 +- 10.10 |
+| GPM + BN freeze | 82.77 +- 4.06 | 4.99 +- 1.70 | 5.07 +- 1.39 | 6.81 +- 8.44 | 5.90 +- 4.75 | 73.94 +- 5.77 | 64.62 +- 6.03 |
+| L2-SP (lambda = 1, n = 3) | 79.21 +- 7.12 | 25.60 +- 5.40 | 23.09 +- 8.45 | 7.02 +- 6.79 | 16.31 +- 6.10 | 85.38 +- 7.67 | 56.53 +- 6.51 |
+| L2-SP (lambda = 10, n = 3) | 79.89 +- 7.29 | 23.66 +- 6.07 | 23.65 +- 7.33 | 7.71 +- 4.60 | 15.69 +- 5.26 | 85.25 +- 9.26 | 55.92 +- 6.41 |
+| L2-SP (lambda = 100, n = 3) | 79.04 +- 8.09 | 24.36 +- 6.22 | 24.35 +- 7.62 | 7.51 +- 7.03 | 15.94 +- 6.63 | 84.12 +- 9.66 | 56.81 +- 6.65 |
 
-| Method | mAP@0.50 on C after Stage 3 | Forward transfer on C (vs. training on C only) | Layer-10 CKA (Stage 1 vs. 3, Domain A frames) | Layer-10 subspace similarity (top-10 PCA) |
-|---|---|---|---|---|
-| Naive FT | 97.21 +- 1.97 | +0.98 +- 1.66 | 0.8149 +- 0.0111 | 0.2213 +- 0.0154 |
-| BN-stats freeze (invalid) | 33.15 +- 3.99 | -63.08 +- 1.27 | 1.0000 | 1.0000 |
-| L2-SP anchor | 94.38 +- 2.54 | -1.85 +- 3.71 | 0.7825 +- 0.0170 | 0.2242 +- 0.0145 |
-| GPM + BN freeze | 99.52 +- 0.34 | +3.29 +- 2.47 | 0.8532 +- 0.0782 | 0.5823 +- 0.0133 |
+L2-SP was run on three seeds only and is not distinguishable from naive fine-tuning at any lambda. Whether the anchor acts as intended has not been verified.
 
-[Continual Learning Summary](docs/continual_cl_summary.png)
+### Layer-wise representation stability (Domain A validation frames, Stage 1 vs. Stage 3)
 
-**Note on the BN-stats freeze row.** Its features are identical to the Stage-1 model (CKA and subspace similarity exactly 1.0000 with zero variance) and adaptation to Domain C failed (33.15% mAP@0.50). The weights did not change during adaptation, so the 0% forgetting is an artifact of a failed run, not evidence of stability. The cause is under investigation.
+CKA is computed on the same frames before and after adaptation. Subspace similarity is the mean cos^2 of the principal angles between top-10 PCA subspaces of the global-average-pooled features.
+
+| Method | CKA L4 | CKA L6 | CKA L10 | Subspace L4 | Subspace L6 | Subspace L10 |
+|---|---|---|---|---|---|---|
+| Naive FT | 0.9256 +- 0.0212 | 0.9601 +- 0.0110 | 0.8628 +- 0.0631 | 0.7085 +- 0.0483 | 0.6768 +- 0.0585 | 0.3832 +- 0.0626 |
+| BN-stats only | 0.9298 +- 0.0246 | 0.9397 +- 0.0352 | 0.8956 +- 0.0442 | 0.7508 +- 0.0214 | 0.7164 +- 0.0312 | 0.4039 +- 0.0418 |
+| BN-full freeze | 0.9250 +- 0.0342 | 0.9435 +- 0.0390 | 0.8896 +- 0.0402 | 0.7436 +- 0.0218 | 0.7173 +- 0.0348 | 0.3958 +- 0.0303 |
+| GPM only | 0.9359 +- 0.0204 | 0.9678 +- 0.0043 | 0.8749 +- 0.0380 | 0.7659 +- 0.0583 | 0.7397 +- 0.0463 | 0.4100 +- 0.0780 |
+| GPM + BN freeze | 0.9933 +- 0.0030 | 0.9959 +- 0.0027 | 0.9903 +- 0.0049 | 0.9466 +- 0.0106 | 0.9509 +- 0.0191 | 0.8728 +- 0.0209 |
+
+### Paired comparisons (n = 5 seeds, 95% confidence intervals, unadjusted p-values)
+
+GPM + BN freeze vs. Naive FT:
+- Forgetting on Domain A (16 shared classes): -18.6 points (95% CI -25.9 to -11.2, p = 0.002, Holm-adjusted p of about 0.009 across the four methods; lower on 5/5 seeds).
+- Layer-10 subspace similarity +0.490 (p < 0.001, 5/5 seeds) and layer-10 CKA +0.127 (p = 0.012, 5/5 seeds).
+- Domain C mAP: -11.8 points (95% CI -18.5 to -5.2, p = 0.008, lower on 5/5 seeds), so the stability gain comes with reduced plasticity.
+- Final three-domain mAP: +2.6 points (95% CI -4.1 to +9.3, p = 0.34) and held-out D mAP: +8.3 points (95% CI -1.2 to +17.8, p = 0.073). Neither is distinguishable from Naive FT at n = 5.
+
+GPM + BN freeze vs. its components:
+- vs. BN-full freeze: forgetting on A (16 shared classes) is 11.5 points lower (95% CI -22.9 to -0.1, p = 0.049, 4/5 seeds); mean forgetting over A and B is 13.7 points lower (p = 0.005), mostly because BN-full freeze forgets Domain B more.
+- vs. GPM only: forgetting on A is 19.4 points lower (p = 0.011), final three-domain mAP is 11.8 points higher (p = 0.014) and held-out D mAP is 17.6 points higher (p = 0.009).
+
+The single components do not reproduce the effect: BN-stats only and BN-full freeze reduce forgetting on A (16 shared classes) by 5.8 and 7.1 points relative to Naive FT (p = 0.31 and 0.25), and GPM only does not reduce it at all (+0.8 points, p = 0.70) while lowering final mAP by 9.2 points (p = 0.020).
 
 ### Observations
 
-- Naive fine-tuning forgets heavily: on average 81.3 points of mAP@0.50 on Domains A and B.
-- GPM + BN freeze reduces mean forgetting to 59.3 points and forgetting of Domain A on shared classes from 67.5 to 40.3 points, and retains more of the top-10 feature subspace at layer 10 (0.58 vs. 0.22). Layer-10 CKA differs little (0.85 vs. 0.81, with larger seed variance for GPM).
-- The L2-SP anchor with lambda = 0.01 behaves like naive fine-tuning; the anchor is probably too weak and was not tuned.
-- Forward transfer from Stage-1 pretraining is close to zero for all valid methods compared with fine-tuning on Domain C alone.
-- On the independent Domain D all methods reach only 37-53% mAP@0.50, versus 94-99% in-domain on Domain C. Differences between methods on Domain D are within seed variance.
+- With lr = 0.001, naive fine-tuning forgets 14.5 points on average over Domains A and B. Forgetting depends strongly on the step size: in earlier runs with lr = 0.01 it was much larger and the BN-stats run was unstable, so step size is a confound.
+- The combination of GPM and full BatchNorm freezing is the only arm that preserved Domain A and the layer-wise feature subspaces. This is consistent with projection protecting convolution weights while BatchNorm statistics and affine parameters would otherwise drift, but that mechanism has not been tested directly.
+- GPM only has the lowest plasticity of all arms (Domain C mAP 69.20 vs. 85.76 for Naive FT) yet does not forget less, so lower plasticity alone does not explain the stability of GPM + BN. A plasticity-matched control (e.g. Naive FT at a smaller step size or fewer epochs) has not been run.
+- The held-out D gain over Naive FT (56.33) appears for every BN-freezing arm (63.6-64.6) with or without GPM, so it should not be attributed to projection. All methods remain far below the joint upper bound on D (73.43).
 
 ### Limitations
 
-- Three seeds, small validation sets (45 and 59 images in Domains B and C) and highly correlated frames from short recordings; differences between methods should be treated as preliminary.
-- One signer and one setup per webcam domain; B and C differ in classes, not only in appearance.
-- No ablation yet that separates gradient projection from BatchNorm freezing, no tuned L2-SP strength, and no joint-training upper bound.
-- CKA and principal-angle similarity are computed on global-average-pooled features of one layer (150 frames per domain), so they are coarse indicators of representation drift.
-- The models released on Hugging Face were validated on random in-domain splits; the gap between in-domain validation and the independent Domain D above shows that those validation numbers overestimate cross-domain performance.
-
-### Planned follow-ups
-
-- Diagnose and fix the BN-stats freeze run.
-- Add a GPM-only arm and a BN-freeze arm with frozen affine parameters.
-- Tune the L2-SP strength.
-- Report Stage-1 and train-on-C-only baselines on Domain D, plus a joint-training reference.
-- Use more seeds and report paired differences.
+- Five seeds (L2-SP: three), small validation sets (45 and 59 images in Domains B and C) and strongly correlated frames from short recordings; one signer per webcam domain.
+- Domains B and C differ in their class subsets, not only in appearance.
+- The gap between in-domain performance on C (86-88% for the non-projection arms) and the independent Domain D (56-65%) is large.
+- GPM basis sizes are not logged, so growth of the stored bases across stages is not measured.
+- The L2-SP anchor shows no effect even at lambda = 100 and has not been verified (e.g. by logging the distance to the stage-start weights).
+- Forward transfer is not reported: the "train on C only" reference was trained with the short adaptation recipe and is under-trained.
 
 ### Reproduce
 
 ```bash
-# 1. Build dHash-deduplicated domain splits (Hamming distance >= 6)
+# 1. Build perceptual-dHash-deduplicated domain splits (Hamming distance >= 6)
 python3 scripts/build_and_audit_splits.py
 
-# 2. Run the 3-seed sequential adaptation benchmark
-python3 scripts/run_continual_experiment.py \
-  --seeds 0 1 2 \
+# 2. Run the 5-seed continual learning ablation
+python3 scripts/run_continual_ablation.py \
+  --seeds 0 1 2 3 4 \
+  --methods naive_ft bn_stats_only bn_full_freeze gpm_only gpm_bn \
   --epochs-stage1 20 \
   --epochs-adapt 10 \
+  --lr-adapt 0.001 \
+  --warmup-epochs 1.0 \
+  --clip-norm 2.0 \
   --svd-energy 0.90 \
   --batch 32 \
-  --imgsz 416
+  --imgsz 416 \
+  --work-dir runs/ablation_lr001 \
+  --results-dir results/ablation_lr001
+
+# 3. L2-SP sweep (repeat for lambda = 1, 10, 100; three seeds)
+python3 scripts/run_continual_ablation.py \
+  --seeds 0 1 2 \
+  --methods l2sp \
+  --l2sp-lambda 10 \
+  --lr-adapt 0.001 \
+  --no-joint --no-scratch \
+  --work-dir runs/l2sp_sweep_lam_10.0 \
+  --results-dir results/l2sp_sweep_lam_10.0
 ```
 
-Outputs are written to `results/continual_exp/` (`continual_experiment_results.json`, `summary_table.csv`, `continual_cl_summary.png`).
+Results are written to the chosen `--results-dir` (`continual_ablation_results.json`, `ablation_summary_table.csv`). Use a separate `--work-dir` per configuration: with `--reuse`, existing weights of finished runs are reused.
 
 ## Standard Detector Setup & Quickstart
 
@@ -114,22 +144,12 @@ make prepare-data
 
 This creates `datasets/asl_yolo_mp/` with train/val splits and visualizations under `vis/`.
 
-### Train
+### Train, visualize, and run webcam inference
 
 ```bash
 make train
+make visualize
+make infer
 ```
 
 Weights and metrics are saved under `runs/detect/asl_yolo11n_mp/`.
-
-### Quick QA: visualize bounding boxes
-
-```bash
-make visualize
-```
-
-### Inference (webcam)
-
-```bash
-make infer
-```

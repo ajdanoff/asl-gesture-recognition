@@ -1,0 +1,17 @@
+method,metric,mean,std_ddof1,n_seeds
+l2sp,cka_A_layer10_s1_s3,0.8593,0.0789,3
+l2sp,cka_A_layer4_s1_s3,0.9144,0.0224,3
+l2sp,cka_A_layer6_s1_s3,0.9556,0.0090,3
+l2sp,final_avg_map50,0.7989,0.0729,3
+l2sp,forgetting_A,0.2366,0.0607,3
+l2sp,forgetting_A_sess1_classes,0.2369,0.1020,3
+l2sp,forgetting_A_sess2_classes,0.2365,0.0733,3
+l2sp,forgetting_B,0.0771,0.0460,3
+l2sp,map50_C_final,0.8525,0.0926,3
+l2sp,map50_D_final,0.5592,0.0641,3
+l2sp,map50_D_stage1,0.3752,0.0162,3
+l2sp,mean_forgetting,0.1569,0.0526,3
+l2sp,recall_D_final,0.5180,0.1153,3
+l2sp,subspace_sim_A_layer10,0.3973,0.0902,3
+l2sp,subspace_sim_A_layer4,0.7209,0.0239,3
+l2sp,subspace_sim_A_layer6,0.6892,0.0292,3
