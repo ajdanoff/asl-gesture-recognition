@@ -1,7 +1,8 @@
-"""Exemplar-free continual learning benchmark on ASL domains with YOLO11n.
+"""Exemplar-free continual learning benchmark and ablation on ASL domains with YOLO11n.
 
 Stages: A (studio) -> B (webcam S1) -> C (webcam S2); D (held-out) is evaluation only.
-Arms:   naive_ft | bn_freeze | l2sp | gpm_bn (gradient projection + frozen BatchNorm).
+Arms:   naive_ft | bn_stats_only | bn_full_freeze | l2sp | gpm_only | gpm_bn
+Refs:   stage1 (A only) | scratch_c (C only) | joint_abc (A+B+C upper bound)
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from collections import defaultdict
 from pathlib import Path
 
 import cv2
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
@@ -49,19 +49,32 @@ SESSION_2 = {
     "T",
     "U",
 }
+COMMON_22_CLASSES = sorted(SESSION_1 | SESSION_2)
 FEATURE_LAYERS = (4, 6, 10)  # P3, P4, P5 backbone features feeding the neck
 MAX_PROJ_LAYER = 22  # project convs of layers 0..22 (Detect head = 23 is left free)
-METHODS = ("naive_ft", "bn_freeze", "l2sp", "gpm_bn")
+
+METHODS = (
+    "naive_ft",
+    "bn_stats_only",
+    "bn_full_freeze",
+    "l2sp",
+    "gpm_only",
+    "gpm_bn",
+)
 LABELS = {
     "naive_ft": "Naive FT",
-    "bn_freeze": "BN-stats freeze",
+    "bn_stats_only": "BN-stats only",
+    "bn_full_freeze": "BN-full freeze",
     "l2sp": "L2-SP anchor",
+    "gpm_only": "GPM only",
     "gpm_bn": "GPM + BN freeze",
 }
 COLORS = {
     "naive_ft": "#d9534f",
-    "bn_freeze": "#f0ad4e",
+    "bn_stats_only": "#f0ad4e",
+    "bn_full_freeze": "#9b59b6",
     "l2sp": "#5cb85c",
+    "gpm_only": "#17a2b8",
     "gpm_bn": "#0275d8",
 }
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -69,57 +82,35 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Exemplar-free continual learning benchmark (YOLO11n, ASL domains)."
+        description="Exemplar-free continual learning ablation (YOLO11n, ASL domains)."
     )
     p.add_argument("--data-root", type=Path, default=Path("datasets/continual_domains"))
     p.add_argument("--base-model", type=str, default="yolo11n.pt")
     p.add_argument("--work-dir", type=Path, default=Path("runs/continual_exp"))
     p.add_argument("--results-dir", type=Path, default=Path("results/continual_exp"))
-    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     p.add_argument(
         "--methods", type=str, nargs="+", default=list(METHODS), choices=list(METHODS)
     )
-    p.add_argument("--epochs-stage1", type=int, default=15)
-    p.add_argument("--epochs-adapt", type=int, default=8)
+    p.add_argument("--epochs-stage1", type=int, default=20)
+    p.add_argument("--epochs-adapt", type=int, default=10)
     p.add_argument("--batch", type=int, default=32)
     p.add_argument("--imgsz", type=int, default=416)
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=2)
     p.add_argument(
-        "--device", type=str, default="0" if torch.cuda.is_available() else "cpu"
+        "--device",
+        type=str,
+        default="cuda:0" if torch.cuda.is_available() else "cpu",
     )
-    p.add_argument(
-        "--lr-adapt", type=float, default=0.01, help="SGD lr for adaptation stages."
-    )
-    p.add_argument(
-        "--l2sp-lambda", type=float, default=0.01, help="L2-SP anchor strength."
-    )
-    p.add_argument(
-        "--svd-energy",
-        type=float,
-        default=0.95,
-        help="Energy kept per layer in the GPM basis.",
-    )
-    p.add_argument(
-        "--n-basis-images",
-        type=int,
-        default=128,
-        help="Train images per stage for GPM bases.",
-    )
-    p.add_argument(
-        "--n-embed-images",
-        type=int,
-        default=150,
-        help="Val images per domain for CKA/subspaces.",
-    )
+    p.add_argument("--lr-adapt", type=float, default=0.01)
+    p.add_argument("--l2sp-lambda", type=float, default=1.0)
+    p.add_argument("--svd-energy", type=float, default=0.90)
+    p.add_argument("--n-basis-images", type=int, default=128)
+    p.add_argument("--n-embed-images", type=int, default=150)
     p.add_argument("--subspace-rank", type=int, default=10)
-    p.add_argument(
-        "--no-scratch",
-        action="store_true",
-        help="Skip the from-scratch reference on Domain C.",
-    )
-    p.add_argument(
-        "--reuse", action="store_true", help="Reuse existing weights of finished runs."
-    )
+    p.add_argument("--no-scratch", action="store_true")
+    p.add_argument("--no-joint", action="store_true")
+    p.add_argument("--reuse", action="store_true")
     return p.parse_args()
 
 
@@ -168,9 +159,40 @@ def iter_batches(paths: list[Path], imgsz: int, bs: int = 16):
             yield t
 
 
+def build_joint_yaml(data_root: Path) -> Path:
+    """Create a joint A+B+C training YAML without duplicating image files."""
+    joint_dir = data_root / "_joint_abc"
+    joint_dir.mkdir(parents=True, exist_ok=True)
+    train_txt = joint_dir / "train_all.txt"
+    val_txt = joint_dir / "val_all.txt"
+
+    train_lines = [
+        str(p.resolve())
+        for d in TRAIN_DOMAINS
+        for p in list_images(data_root, d, "train")
+    ]
+    val_lines = [
+        str(p.resolve())
+        for d in TRAIN_DOMAINS
+        for p in list_images(data_root, d, "val")
+    ]
+    train_txt.write_text("\n".join(train_lines) + "\n", encoding="utf-8")
+    val_txt.write_text("\n".join(val_lines) + "\n", encoding="utf-8")
+
+    names_str = ", ".join(f"'{c}'" for c in COMMON_22_CLASSES)
+    yaml_path = joint_dir / "data.yaml"
+    yaml_path.write_text(
+        f"train: {train_txt.resolve()}\n"
+        f"val: {val_txt.resolve()}\n"
+        f"nc: {len(COMMON_22_CLASSES)}\n"
+        f"names: [{names_str}]\n",
+        encoding="utf-8",
+    )
+    return yaml_path
+
+
 # ----------------------------------------------------------------------------- representation metrics
 def linear_cka(X: np.ndarray, Y: np.ndarray) -> float:
-    """Linear CKA between paired feature matrices [N, D] (rows must be the same images)."""
     X = X.astype(np.float64) - X.mean(0, keepdims=True)
     Y = Y.astype(np.float64) - Y.mean(0, keepdims=True)
     hxy = np.linalg.norm(X.T @ Y, ord="fro") ** 2
@@ -186,7 +208,6 @@ def top_subspace(X: np.ndarray, r: int) -> np.ndarray:
 
 
 def subspace_similarity(Xa: np.ndarray, Xb: np.ndarray, r: int) -> float:
-    """Mean cos^2 of principal angles between top-r PCA subspaces (1 = identical)."""
     Ua, Ub = top_subspace(Xa, r), top_subspace(Xb, r)
     k = min(Ua.shape[1], Ub.shape[1])
     s = np.linalg.svd(Ua[:, :k].T @ Ub[:, :k], compute_uv=False)
@@ -237,7 +258,6 @@ def collect_bases(
     energy: float,
     rows_per_batch: int = 2000,
 ) -> dict[str, torch.Tensor]:
-    """Layer-wise input-activation subspaces (unfolded patches), accumulated across stages."""
     net = YOLO(str(weights)).model.to(device).float().eval()
     convs = target_convs(net)
     feats: dict[str, list[torch.Tensor]] = {n: [] for n in convs}
@@ -267,7 +287,7 @@ def collect_bases(
 
     bases: dict[str, torch.Tensor] = {}
     for name, chunks in feats.items():
-        X = torch.cat(chunks).T.double()  # [D, N]
+        X = torch.cat(chunks).T.double()
         total = X.pow(2).sum()
         if old is not None and name in old:
             U_old = old[name].double()
@@ -302,7 +322,7 @@ def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0):
 
         def optimizer_step(self):
             self.scaler.unscale_(self.optimizer)
-            self._cl_modify_grads()
+            self.cl_modify_grads()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
             self.scaler.step(self.optimizer)
             self.scaler.update()
@@ -310,20 +330,23 @@ def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0):
             if self.ema:
                 self.ema.update(self.model)
 
-        def _cl_modify_grads(self):
+        def cl_modify_grads(self):
             params = dict(self.model.named_parameters())
-            if method == "gpm_bn":
+
+            if method in ("bn_full_freeze", "gpm_bn"):
                 for m in self.model.modules():
                     if isinstance(m, nn.BatchNorm2d):
                         for p in m.parameters():
                             if p.grad is not None:
                                 p.grad.zero_()
+
             if method == "l2sp" and ref is not None:
                 for n, p in params.items():
                     r = ref.get(n)
                     if p.grad is not None and r is not None and r.shape == p.shape:
                         p.grad.add_(lam * (p.data - r.to(p.device)))
-            if method == "gpm_bn" and bases is not None:
+
+            if method in ("gpm_only", "gpm_bn") and bases is not None:
                 worst = 0.0
                 for n, U in bases.items():
                     w = params.get(n + ".weight")
@@ -341,7 +364,7 @@ def make_trainer(method: str, bases=None, ref=None, lam: float = 0.0):
                     w.grad.copy_(g_new.view_as(w))
                 if not self._checked:
                     print(
-                        f"[gpm] max ||g_proj U|| / ||g|| after projection: {worst:.2e}"
+                        f"[{method}] max ||g_proj U|| / ||g|| after projection: {worst:.2e}"
                     )
                     type(self)._checked = True
 
@@ -364,11 +387,16 @@ def run_train(
     if args.reuse and best.exists():
         return best
 
+    yolo_device = (
+        args.device.replace("cuda:", "")
+        if args.device.startswith("cuda:")
+        else args.device
+    )
     yolo = YOLO(str(init))
     ref = None
     if method == "l2sp":
         ref = {n: p.detach().cpu().clone() for n, p in yolo.model.named_parameters()}
-    if method in ("bn_freeze", "gpm_bn"):
+    if method in ("bn_stats_only", "bn_full_freeze", "gpm_bn"):
         yolo.add_callback("on_train_batch_start", bn_eval_callback)
 
     kwargs = {
@@ -376,7 +404,7 @@ def run_train(
         "epochs": epochs,
         "batch": args.batch,
         "imgsz": args.imgsz,
-        "device": args.device,
+        "device": yolo_device,
         "workers": args.workers,
         "project": str(run_dir.parent),
         "name": run_dir.name,
@@ -405,6 +433,11 @@ def run_train(
 
 # ----------------------------------------------------------------------------- evaluation
 def evaluate(weights: Path, args: argparse.Namespace) -> dict[str, dict]:
+    yolo_device = (
+        args.device.replace("cuda:", "")
+        if args.device.startswith("cuda:")
+        else args.device
+    )
     yolo = YOLO(str(weights))
     out: dict[str, dict] = {}
     for d in EVAL_DOMAINS:
@@ -412,7 +445,7 @@ def evaluate(weights: Path, args: argparse.Namespace) -> dict[str, dict]:
             data=str(args.data_root / d / "data.yaml"),
             imgsz=args.imgsz,
             batch=args.batch,
-            device=args.device,
+            device=yolo_device,
             verbose=False,
             plots=False,
         )
@@ -437,10 +470,9 @@ def sub_map(ev: dict, classes: set[str]) -> float:
 
 
 # ----------------------------------------------------------------------------- one seed
-def run_seed(seed: int, args: argparse.Namespace) -> dict:
+def run_seed(seed: int, args: argparse.Namespace, joint_yaml: Path | None) -> dict:
     sd = args.work_dir / f"seed{seed}"
     yaml = {d: args.data_root / d / "data.yaml" for d in EVAL_DOMAINS}
-
     embed_paths = {
         d: stratified_sample(
             list_images(args.data_root, d, "val"), args.n_embed_images, seed=0
@@ -463,26 +495,20 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
         d: extract_features(s1, embed_paths[d], args.imgsz, args.device)
         for d in TRAIN_DOMAINS
     }
-    a_train = stratified_sample(
-        list_images(args.data_root, DOM_A, "train"), args.n_basis_images, seed
-    )
+
+    need_gpm = any(m in ("gpm_only", "gpm_bn") for m in args.methods)
     bases_a = None
-    if "gpm_bn" in args.methods:
+    if need_gpm:
+        a_train = stratified_sample(
+            list_images(args.data_root, DOM_A, "train"), args.n_basis_images, seed
+        )
         bases_a = collect_bases(
             s1, a_train, args.imgsz, args.device, None, args.svd_energy
         )
 
-    gap = {}
-    for x, y in [(DOM_A, DOM_B), (DOM_A, DOM_C), (DOM_B, DOM_C)]:
-        gap[f"{x}|{y}"] = subspace_similarity(
-            feats_s1[x][10], feats_s1[y][10], args.subspace_rank
-        )
-
     scratch_eval = None
     if not args.no_scratch:
-        print(
-            f"\n##### seed {seed}: reference, training on Domain C from scratch #####"
-        )
+        print(f"\n##### seed {seed}: reference, Domain C from scratch #####")
         sc = run_train(
             args.base_model,
             yaml[DOM_C],
@@ -494,13 +520,28 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
         )
         scratch_eval = evaluate(sc, args)
 
+    joint_eval = None
+    if not args.no_joint and joint_yaml is not None:
+        print(f"\n##### seed {seed}: upper bound, joint A+B+C #####")
+        jt = run_train(
+            args.base_model,
+            joint_yaml,
+            sd / "joint_abc",
+            args.epochs_stage1,
+            args,
+            seed,
+            adapt=False,
+        )
+        joint_eval = evaluate(jt, args)
+
     runs: dict[str, dict] = {}
     for method in args.methods:
         print(f"\n##### seed {seed}: method {method} #####")
+        run_tag = f"l2sp_lam{args.l2sp_lambda:g}" if method == "l2sp" else method
         s2 = run_train(
             s1,
             yaml[DOM_B],
-            sd / f"{method}_s2_b",
+            sd / f"{run_tag}_s2_b",
             args.epochs_adapt,
             args,
             seed,
@@ -510,7 +551,7 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
         s2_eval = evaluate(s2, args)
 
         bases_ab = None
-        if method == "gpm_bn":
+        if method in ("gpm_only", "gpm_bn"):
             b_train = stratified_sample(
                 list_images(args.data_root, DOM_B, "train"), args.n_basis_images, seed
             )
@@ -521,7 +562,7 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
         s3 = run_train(
             s2,
             yaml[DOM_C],
-            sd / f"{method}_s3_c",
+            sd / f"{run_tag}_s3_c",
             args.epochs_adapt,
             args,
             seed,
@@ -530,15 +571,10 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
         )
         s3_eval = evaluate(s3, args)
 
-        feats_s2 = {
-            d: extract_features(s2, embed_paths[d], args.imgsz, args.device)
-            for d in (DOM_A, DOM_B)
-        }
         feats_s3 = {
             d: extract_features(s3, embed_paths[d], args.imgsz, args.device)
             for d in TRAIN_DOMAINS
         }
-
         cka_13 = {
             d: {
                 str(layer): linear_cka(feats_s1[d][layer], feats_s3[d][layer])
@@ -546,15 +582,13 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
             }
             for d in TRAIN_DOMAINS
         }
-        cka_12 = {
+        sub_drift = {
             d: {
-                str(layer): linear_cka(feats_s1[d][layer], feats_s2[d][layer])
+                str(layer): subspace_similarity(
+                    feats_s1[d][layer], feats_s3[d][layer], args.subspace_rank
+                )
                 for layer in FEATURE_LAYERS
             }
-            for d in (DOM_A, DOM_B)
-        }
-        sub_drift = {
-            d: subspace_similarity(feats_s1[d][10], feats_s3[d][10], args.subspace_rank)
             for d in TRAIN_DOMAINS
         }
 
@@ -569,43 +603,66 @@ def run_seed(seed: int, args: argparse.Namespace) -> dict:
             "forgetting_A_sess2_classes": sub_map(s1_eval[DOM_A], SESSION_2)
             - sub_map(s3_eval[DOM_A], SESSION_2),
             "map50_C_final": s3_eval[DOM_C]["map50"],
+            "map50_D_stage1": s1_eval[DOM_D]["map50"],
             "map50_D_final": s3_eval[DOM_D]["map50"],
             "recall_D_final": s3_eval[DOM_D]["recall"],
+            "cka_A_layer4_s1_s3": cka_13[DOM_A]["4"],
+            "cka_A_layer6_s1_s3": cka_13[DOM_A]["6"],
             "cka_A_layer10_s1_s3": cka_13[DOM_A]["10"],
-            "subspace_sim_A_s1_s3": sub_drift[DOM_A],
+            "subspace_sim_A_layer4": sub_drift[DOM_A]["4"],
+            "subspace_sim_A_layer6": sub_drift[DOM_A]["6"],
+            "subspace_sim_A_layer10": sub_drift[DOM_A]["10"],
         }
         summary["mean_forgetting"] = 0.5 * (
             summary["forgetting_A"] + summary["forgetting_B"]
         )
         if scratch_eval is not None:
+            summary["map50_D_scratch_c"] = scratch_eval[DOM_D]["map50"]
             summary["forward_transfer_C"] = (
                 s3_eval[DOM_C]["map50"] - scratch_eval[DOM_C]["map50"]
             )
+        if joint_eval is not None:
+            summary["joint_avg_map50"] = float(
+                np.mean([joint_eval[d]["map50"] for d in TRAIN_DOMAINS])
+            )
+            summary["map50_D_joint"] = joint_eval[DOM_D]["map50"]
 
         runs[method] = {
             "stage2_eval": s2_eval,
             "stage3_eval": s3_eval,
             "cka_s1_s3": cka_13,
-            "cka_s1_s2": cka_12,
             "subspace_sim_s1_s3": sub_drift,
             "summary": summary,
         }
 
+    # Paired differences vs naive_ft within the same seed
+    if "naive_ft" in runs:
+        naive_sum = runs["naive_ft"]["summary"]
+        for rdata in runs.values():
+            s = rdata["summary"]
+            s["paired_gain_avg_map50_vs_naive"] = (
+                s["final_avg_map50"] - naive_sum["final_avg_map50"]
+            )
+            s["paired_reduction_forgetting_A_shared_vs_naive"] = (
+                naive_sum["forgetting_A_sess2_classes"]
+                - s["forgetting_A_sess2_classes"]
+            )
+
     return {
         "stage1_eval": s1_eval,
         "scratch_c_eval": scratch_eval,
-        "domain_gap_subspace_sim": gap,
+        "joint_abc_eval": joint_eval,
         "runs": runs,
     }
 
 
-# ----------------------------------------------------------------------------- aggregation and plots
+# ----------------------------------------------------------------------------- aggregation
 def aggregate(
     results: dict, methods: list[str]
 ) -> dict[str, dict[str, tuple[float, float, int]]]:
     table: dict[str, dict[str, tuple[float, float, int]]] = {}
     for m in methods:
-        keys = set()
+        keys: set[str] = set()
         for s in results["seeds"].values():
             keys |= set(s["runs"][m]["summary"].keys())
         table[m] = {}
@@ -617,7 +674,12 @@ def aggregate(
             ]
             vals = [v for v in vals if not np.isnan(v)]
             if vals:
-                table[m][k] = (float(np.mean(vals)), float(np.std(vals)), len(vals))
+                ddof = 1 if len(vals) > 1 else 0
+                table[m][k] = (
+                    float(np.mean(vals)),
+                    float(np.std(vals, ddof=ddof)),
+                    len(vals),
+                )
     return table
 
 
@@ -625,132 +687,41 @@ def save_table(table: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["method", "metric", "mean", "std", "n_seeds"])
+        w.writerow(["method", "metric", "mean", "std_ddof1", "n_seeds"])
         for m, metrics in table.items():
             for k, (mu, sd, n) in metrics.items():
                 w.writerow([m, k, f"{mu:.4f}", f"{sd:.4f}", n])
 
 
-def plot_summary(results: dict, methods: list[str], out_path: Path) -> None:
-    seeds = list(results["seeds"].values())
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150)
-
-    stages = ["Stage 1\n(A)", "Stage 2\n(+B)", "Stage 3\n(+C)"]
-    x = np.arange(3)
-    for m in methods:
-        a = (
-            np.array(
-                [
-                    [
-                        s["stage1_eval"][DOM_A]["map50"],
-                        s["runs"][m]["stage2_eval"][DOM_A]["map50"],
-                        s["runs"][m]["stage3_eval"][DOM_A]["map50"],
-                    ]
-                    for s in seeds
-                ]
-            )
-            * 100
-        )
-        ax1.errorbar(
-            x,
-            a.mean(0),
-            yerr=a.std(0),
-            marker="o",
-            lw=2,
-            color=COLORS[m],
-            label=f"{LABELS[m]} - A",
-            capsize=3,
-        )
-        b = (
-            np.array(
-                [
-                    [
-                        s["runs"][m]["stage2_eval"][DOM_B]["map50"],
-                        s["runs"][m]["stage3_eval"][DOM_B]["map50"],
-                    ]
-                    for s in seeds
-                ]
-            )
-            * 100
-        )
-        ax1.errorbar(
-            x[1:],
-            b.mean(0),
-            yerr=b.std(0),
-            marker="s",
-            ls="--",
-            lw=1.5,
-            color=COLORS[m],
-            capsize=3,
-        )
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(stages)
-    ax1.set_ylabel("mAP@0.50 (%)")
-    ax1.set_title("Retention: Domain A (solid), Domain B (dashed)")
-    ax1.grid(alpha=0.3)
-    ax1.legend(fontsize=8)
-
-    doms = TRAIN_DOMAINS
-    mat = np.array(
-        [
-            [np.mean([s["runs"][m]["cka_s1_s3"][d]["10"] for s in seeds]) for d in doms]
-            for m in methods
-        ]
-    )
-    im = ax2.imshow(mat, vmin=0.0, vmax=1.0, cmap="viridis", aspect="auto")
-    ax2.set_xticks(range(3))
-    ax2.set_xticklabels(["A frames", "B frames", "C frames"])
-    ax2.set_yticks(range(len(methods)))
-    ax2.set_yticklabels([LABELS[m] for m in methods])
-    for i in range(mat.shape[0]):
-        for j in range(mat.shape[1]):
-            ax2.text(
-                j,
-                i,
-                f"{mat[i, j]:.2f}",
-                ha="center",
-                va="center",
-                color="w" if mat[i, j] < 0.6 else "k",
-            )
-    ax2.set_title("CKA(stage-1 vs stage-3 features), layer 10")
-    fig.colorbar(im, ax=ax2, fraction=0.046)
-
-    plt.tight_layout()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(out_path)
-    plt.close(fig)
-
-
 def main() -> None:
     args = parse_args()
     args.results_dir.mkdir(parents=True, exist_ok=True)
+    joint_yaml = None if args.no_joint else build_joint_yaml(args.data_root)
+
     results: dict = {
         "config": {
             k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()
         },
         "seeds": {},
     }
-    out_json = args.results_dir / "continual_experiment_results.json"
+    out_json = args.results_dir / "continual_ablation_results.json"
 
     for seed in args.seeds:
-        results["seeds"][str(seed)] = run_seed(seed, args)
+        results["seeds"][str(seed)] = run_seed(seed, args, joint_yaml)
         out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     table = aggregate(results, list(args.methods))
-    save_table(table, args.results_dir / "summary_table.csv")
+    save_table(table, args.results_dir / "ablation_summary_table.csv")
     results["aggregate"] = {
         m: {k: list(v) for k, v in d.items()} for m, d in table.items()
     }
     out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    plot_summary(
-        results, list(args.methods), args.results_dir / "continual_cl_summary.png"
-    )
 
-    print("\n=== Summary (mean +- std over seeds) ===")
+    print("\n=== Ablation Summary (mean +- sample std [ddof=1] over seeds) ===")
     for m, metrics in table.items():
         print(f"\n[{LABELS[m]}]")
         for k, (mu, sd, n) in metrics.items():
-            print(f"  {k:32s} {mu:8.4f} +- {sd:.4f}  (n={n})")
+            print(f"  {k:44s} {mu:8.4f} +- {sd:.4f}  (n={n})")
 
 
 if __name__ == "__main__":
